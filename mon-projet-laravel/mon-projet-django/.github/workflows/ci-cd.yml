@@ -1,0 +1,521 @@
+name: 🚀 CI/CD Pipeline - Production Ready
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+      - 'feature/**'
+      - 'release/**'
+      - 'hotfix/**'
+  pull_request:
+    branches: [main, develop]
+  schedule:
+    - cron: '0 2 * * *'  # Daily security scan at 2 AM
+  workflow_dispatch:      # Manual trigger
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+  DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+  AWS_REGION: eu-west-3
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com
+
+jobs:
+  # === JOB 1 : TESTS & VALIDATION ===
+  test-and-validate:
+    name: "🧪 Tests & Validation"
+    runs-on: ubuntu-latest-8-cores
+    timeout-minutes: 30
+    
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ${{ secrets.TEST_DB_PASSWORD }}
+          MYSQL_DATABASE: test_db
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=3
+      
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=3
+    
+    steps:
+      - name: "📦 Checkout code"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      
+      - name: "🐘 Setup PHP"
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: mbstring, intl, pdo_mysql, redis, xdebug, zip, gd
+          coverage: xdebug
+          tools: composer, phpunit
+      
+      - name: "💾 Cache dependencies"
+        uses: actions/cache@v3
+        with:
+          path: |
+            ~/.composer/cache
+            vendor/
+          key: ${{ runner.os }}-composer-${{ hashFiles('composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-composer-
+      
+      - name: "📥 Install dependencies"
+        run: |
+          composer install --no-progress --prefer-dist --optimize-autoloader --no-interaction
+          composer dump-autoload
+      
+      - name: "⚙️ Setup test environment"
+        run: |
+          cp .env.example .env.testing
+          echo "APP_ENV=testing" >> .env.testing
+          echo "APP_DEBUG=true" >> .env.testing
+          echo "DB_CONNECTION=mysql" >> .env.testing
+          echo "DB_HOST=127.0.0.1" >> .env.testing
+          echo "DB_PORT=3306" >> .env.testing
+          echo "DB_DATABASE=test_db" >> .env.testing
+          echo "DB_USERNAME=root" >> .env.testing
+          echo "DB_PASSWORD=${{ secrets.TEST_DB_PASSWORD }}" >> .env.testing
+          echo "REDIS_HOST=127.0.0.1" >> .env.testing
+          echo "REDIS_PORT=6379" >> .env.testing
+      
+      - name: "🗄️ Setup test database"
+        run: |
+          php artisan migrate:fresh --env=testing --force
+          php artisan db:seed --env=testing --force
+        env:
+          DB_PORT: ${{ job.services.mysql.ports[3306] }}
+          REDIS_PORT: ${{ job.services.redis.ports[6379] }}
+      
+      - name: "🧪 Run tests with coverage"
+        run: |
+          php artisan test --env=testing \
+            --parallel \
+            --coverage-clover=coverage.xml \
+            --log-junit=junit.xml \
+            --coverage-text --min=70
+        env:
+          DB_PORT: ${{ job.services.mysql.ports[3306] }}
+          REDIS_PORT: ${{ job.services.redis.ports[6379] }}
+      
+      - name: "📊 Upload test results"
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: |
+            coverage.xml
+            junit.xml
+            storage/logs/
+            reports/
+      
+      - name: "🔍 Security scan"
+        run: |
+          composer require --dev enlightn/security-checker
+          ./vendor/bin/security-checker security:check --format=json > security-report.json
+        continue-on-error: true
+      
+      - name: "📦 Dependency audit"
+        run: |
+          npm audit --production || true
+          composer audit --format=json || true
+      
+      - name: "✅ Quality gates"
+        run: |
+          # Check test coverage
+          COVERAGE=$(grep -o 'line-rate="[^"]*"' coverage.xml | sed 's/line-rate="//' | sed 's/"//')
+          if (( $(echo "$COVERAGE < 0.7" | bc -l) )); then
+            echo "❌ Coverage too low: $COVERAGE"
+            exit 1
+          fi
+          echo "✅ Coverage acceptable: $COVERAGE"
+
+  # === JOB 2 : BUILD DOCKER IMAGE ===
+  build-docker-image:
+    name: "🐳 Build & Push Docker Image"
+    runs-on: ubuntu-latest
+    needs: test-and-validate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    
+    steps:
+      - name: "📦 Checkout code"
+        uses: actions/checkout@v4
+      
+      - name: "🔑 Login to DockerHub"
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      
+      - name: "🔧 Setup Docker Buildx"
+        uses: docker/setup-buildx-action@v3
+      
+      - name: "🏗️ Build and push"
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.DOCKERHUB_USERNAME }}/app:latest
+            ${{ env.DOCKERHUB_USERNAME }}/app:${{ github.sha }}
+            ${{ env.DOCKERHUB_USERNAME }}/app:${{ github.ref_name }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      
+      - name: "📋 Generate SBOM"
+        uses: anchore/sbom-action@v0
+        with:
+          format: spdx-json
+          artifact-name: sbom-spdx.json
+      
+      - name: "🔒 Scan image for vulnerabilities"
+        uses: anchore/scan-action@v3
+        with:
+          image: ${{ env.DOCKERHUB_USERNAME }}/app:${{ github.sha }}
+          fail-build: false
+          severity-cutoff: high
+
+  # === JOB 3 : DÉPLOIEMENT STAGING ===
+  deploy-staging:
+    name: "🚀 Deploy to Staging"
+    runs-on: ubuntu-latest
+    needs: [test-and-validate, build-docker-image]
+    if: github.ref == 'refs/heads/develop' || github.event_name == 'pull_request'
+    environment: staging
+    
+    steps:
+      - name: "📦 Checkout code"
+        uses: actions/checkout@v4
+      
+      - name: "📝 Configure SSH"
+        uses: webfactory/ssh-agent@v0.8.0
+        with:
+          ssh-private-key: ${{ secrets.STAGING_SSH_KEY }}
+      
+      - name: "🚀 Deploy to staging server"
+        run: |
+          # Déploiement automatique sur serveur staging
+          ssh -o StrictHostKeyChecking=no \
+              -o UserKnownHostsFile=/dev/null \
+              ${{ secrets.STAGING_SSH_USER }}@${{ secrets.STAGING_SSH_HOST }} "
+            # 1. Créer le dossier du projet
+            mkdir -p /var/www/staging/${{ github.event.repository.name }}
+            cd /var/www/staging/${{ github.event.repository.name }}
+            
+            # 2. Pull le code
+            git pull origin develop || git clone ${{ github.server_url }}/${{ github.repository }} .
+            
+            # 3. Pull l'image Docker
+            docker pull ${{ env.DOCKERHUB_USERNAME }}/app:${{ github.sha }}
+            
+            # 4. Arrêter l'ancien conteneur
+            docker stop app-staging || true
+            docker rm app-staging || true
+            
+            # 5. Démarrer le nouveau conteneur
+            docker run -d \
+              --name app-staging \
+              --restart unless-stopped \
+              --network webnet \
+              -p 8080:80 \
+              -e APP_ENV=staging \
+              -e APP_DEBUG=false \
+              -e DB_HOST=${{ secrets.STAGING_DB_HOST }} \
+              -e DB_DATABASE=${{ secrets.STAGING_DB_NAME }} \
+              -e DB_USERNAME=${{ secrets.STAGING_DB_USER }} \
+              -e DB_PASSWORD='${{ secrets.STAGING_DB_PASSWORD }}' \
+              -e REDIS_HOST=${{ secrets.STAGING_REDIS_HOST }} \
+              -v /var/www/staging/storage:/var/www/html/storage \
+              -v /var/www/staging/logs:/var/www/html/storage/logs \
+              --label 'traefik.enable=true' \
+              --label 'traefik.http.routers.app-staging.rule=Host(`staging.${{ github.event.repository.name }}.com`)' \
+              ${{ env.DOCKERHUB_USERNAME }}/app:${{ github.sha }}
+            
+            # 6. Nettoyer les anciennes images
+            docker system prune -af --filter 'until=24h'
+            
+            # 7. Log du déploiement
+            echo 'Déploiement réussi à $(date)' >> /var/log/deployments.log
+          "
+      
+      - name: "🌐 Health check staging"
+        run: |
+          echo "Vérification de l'application staging..."
+          for i in {1..10}; do
+            if curl -f http://${{ secrets.STAGING_SSH_HOST }}:8080/health; then
+              echo "✅ Application staging accessible"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "❌ L'application staging n'est pas accessible"
+          exit 1
+      
+      - name: "📢 Notification Slack staging"
+        uses: 8398a7/action-slack@v3
+        if: always()
+        with:
+          status: ${{ job.status }}
+          channel: '#deployments'
+          author_name: Staging Deployment
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  # === JOB 4 : DÉPLOIEMENT PRODUCTION ===
+  deploy-production:
+    name: "🚀 Deploy to Production"
+    runs-on: ubuntu-latest
+    needs: 
+      - test-and-validate
+      - build-docker-image
+      - deploy-staging
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: production
+    
+    steps:
+      - name: "⏳ Wait for manual approval"
+        uses: trstringer/manual-approval@v1
+        with:
+          secret: ${{ github.token }}
+          approvers: ${{ secrets.PRODUCTION_APPROVERS }}
+          minimum-approvals: 1
+          issue-title: "Approbation déploiement production"
+          issue-body: "Approuver le déploiement de ${{ github.sha }} vers production?"
+      
+      - name: "📦 Checkout code"
+        uses: actions/checkout@v4
+      
+      - name: "📝 Configure SSH"
+        uses: webfactory/ssh-agent@v0.8.0
+        with:
+          ssh-private-key: ${{ secrets.PRODUCTION_SSH_KEY }}
+      
+      - name: "🚀 Deploy with zero downtime"
+        run: |
+          # Script de déploiement blue-green avec zero downtime
+          DEPLOY_TIMESTAMP=$(date +%Y%m%d%H%M%S)
+          BLUE_DIR="/var/www/production/blue"
+          GREEN_DIR="/var/www/production/green"
+          CURRENT_SYMLINK="/var/www/production/current"
+          
+          # Déterminer la cible du déploiement
+          if [ -L "$CURRENT_SYMLINK" ]; then
+            CURRENT_TARGET=$(readlink -f $CURRENT_SYMLINK)
+            if [ "$CURRENT_TARGET" = "$BLUE_DIR" ]; then
+              TARGET_DIR="$GREEN_DIR"
+              OLD_DIR="$BLUE_DIR"
+            else
+              TARGET_DIR="$BLUE_DIR"
+              OLD_DIR="$GREEN_DIR"
+            fi
+          else
+            TARGET_DIR="$BLUE_DIR"
+            OLD_DIR=""
+          fi
+          
+          # Créer le répertoire cible
+          ssh -o StrictHostKeyChecking=no ${{ secrets.PRODUCTION_SSH_USER }}@${{ secrets.PRODUCTION_SSH_HOST }} "
+            mkdir -p $TARGET_DIR
+            cd $TARGET_DIR
+            
+            # Clone/Pull du code
+            if [ -d '.git' ]; then
+              git pull origin main
+            else
+              git clone ${{ github.server_url }}/${{ github.repository }} .
+            fi
+            
+            # Pull de l'image Docker
+            docker pull ${{ env.DOCKERHUB_USERNAME }}/app:${{ github.sha }}
+            
+            # Arrêter les conteneurs de l'ancien déploiement
+            docker stop app-$OLD_DIR 2>/dev/null || true
+            docker rm app-$OLD_DIR 2>/dev/null || true
+            
+            # Démarrer le nouveau conteneur
+            docker run -d \
+              --name app-$TARGET_DIR \
+              --restart always \
+              --network=production \
+              -p 8081:80 \
+              -e APP_ENV=production \
+              -e APP_DEBUG=false \
+              -e APP_URL=https://${{ secrets.PRODUCTION_DOMAIN }} \
+              -e DB_HOST=${{ secrets.PRODUCTION_DB_HOST }} \
+              -e DB_DATABASE=${{ secrets.PRODUCTION_DB_NAME }} \
+              -e DB_USERNAME=${{ secrets.PRODUCTION_DB_USER }} \
+              -e DB_PASSWORD='${{ secrets.PRODUCTION_DB_PASSWORD }}' \
+              -e REDIS_HOST=${{ secrets.PRODUCTION_REDIS_HOST }} \
+              -e SENTRY_DSN='${{ secrets.SENTRY_DSN }}' \
+              -v /var/www/production/storage:/var/www/html/storage \
+              -v /var/www/production/logs:/var/www/html/storage/logs \
+              --health-cmd='curl -f http://localhost:80/health || exit 1' \
+              --health-interval=30s \
+              --health-timeout=10s \
+              --health-retries=3 \
+              ${{ env.DOCKERHUB_USERNAME }}/app:${{ github.sha }}
+            
+            # Attendre que le conteneur soit healthy
+            echo 'En attente du démarrage du conteneur...'
+            sleep 30
+            
+            # Vérifier la santé du conteneur
+            if docker inspect --format='{{.State.Health.Status}}' app-$TARGET_DIR | grep -q healthy; then
+              echo '✅ Conteneur healthy'
+              
+              # Mettre à jour le symlink
+              rm -f $CURRENT_SYMLINK
+              ln -sf $TARGET_DIR $CURRENT_SYMLINK
+              
+              # Recharger Nginx/Traefik
+              docker exec traefik kill -HUP 1
+              
+              # Arrêter l'ancien conteneur si existe
+              if [ -n \"$OLD_DIR\" ]; then
+                docker stop app-$OLD_DIR
+                docker rm app-$OLD_DIR
+              fi
+              
+              # Nettoyage des anciennes images
+              docker image prune -af --filter 'until=72h'
+              
+              echo '🚀 Déploiement terminé avec succès'
+              
+              # Sauvegarder la base de données avant migration
+              mysqldump -h ${{ secrets.PRODUCTION_DB_HOST }} \
+                -u ${{ secrets.PRODUCTION_DB_USER }} \
+                -p'${{ secrets.PRODUCTION_DB_PASSWORD }}' \
+                ${{ secrets.PRODUCTION_DB_NAME }} \
+                > /backup/db-backup-$(date +%Y%m%d%H%M%S).sql
+                
+              # Exécuter les migrations
+              docker exec app-$TARGET_DIR php artisan migrate --force
+              
+            else
+              echo '❌ Le conteneur n est pas healthy'
+              # Rollback automatique
+              if [ -n \"$OLD_DIR\" ]; then
+                echo '🔙 Rollback vers la version précédente'
+                rm -f $CURRENT_SYMLINK
+                ln -sf $OLD_DIR $CURRENT_SYMLINK
+                docker restart app-$OLD_DIR
+              fi
+              exit 1
+            fi
+          "
+      
+      - name: "🌐 Smoke tests production"
+        run: |
+          echo "Exécution des smoke tests..."
+          
+          # Tests de santé
+          curl -f https://${{ secrets.PRODUCTION_DOMAIN }}/health || exit 1
+          
+          # Test de la base de données
+          curl -f https://${{ secrets.PRODUCTION_DOMAIN }}/api/status || exit 1
+          
+          # Test des services externes
+          curl -f https://${{ secrets.PRODUCTION_DOMAIN }}/api/health/redis || exit 1
+          
+          echo "✅ Tous les smoke tests passent"
+      
+      - name: "📈 Monitor after deployment"
+        run: |
+          # Surveiller les logs pendant 5 minutes
+          echo "Surveillance post-déploiement..."
+          ssh ${{ secrets.PRODUCTION_SSH_USER }}@${{ secrets.PRODUCTION_SSH_HOST }} "
+            timeout 300 tail -f /var/www/production/logs/laravel.log | \
+            grep -E '(ERROR|FATAL|Exception)' || true
+          "
+      
+      - name: "📢 Notification"
+        uses: 8398a7/action-slack@v3
+        if: always()
+        with:
+          status: ${{ job.status }}
+          channel: '#production-deployments'
+          author_name: Production Deployment Bot
+          fields: workflow,job,commit,message,ref
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  # === JOB 5 : ROLLBACK AUTOMATIQUE ===
+  rollback:
+    name: "🔙 Auto Rollback"
+    runs-on: ubuntu-latest
+    needs: [deploy-production]
+    if: failure() && github.ref == 'refs/heads/main'
+    
+    steps:
+      - name: "📝 Configure SSH"
+        uses: webfactory/ssh-agent@v0.8.0
+        with:
+          ssh-private-key: ${{ secrets.PRODUCTION_SSH_KEY }}
+      
+      - name: "🔙 Execute rollback"
+        run: |
+          ssh -o StrictHostKeyChecking=no ${{ secrets.PRODUCTION_SSH_USER }}@${{ secrets.PRODUCTION_SSH_HOST }} "
+            CURRENT_SYMLINK='/var/www/production/current'
+            BLUE_DIR='/var/www/production/blue'
+            GREEN_DIR='/var/www/production/green'
+            
+            # Déterminer la version précédente
+            CURRENT_TARGET=\$(readlink -f \$CURRENT_SYMLINK)
+            if [ \"\$CURRENT_TARGET\" = \"\$BLUE_DIR\" ]; then
+              PREVIOUS_DIR=\"\$GREEN_DIR\"
+            else
+              PREVIOUS_DIR=\"\$BLUE_DIR\"
+            fi
+            
+            # Vérifier si la version précédente existe
+            if [ -d \"\$PREVIOUS_DIR\" ]; then
+              echo '🔙 Rollback vers \$PREVIOUS_DIR'
+              
+              # Arrêter le conteneur actuel
+              docker stop app-\$(basename \$CURRENT_TARGET) 2>/dev/null || true
+              
+              # Démarrer l'ancien conteneur
+              docker start app-\$(basename \$PREVIOUS_DIR) 2>/dev/null || \
+              docker run -d \
+                --name app-\$(basename \$PREVIOUS_DIR) \
+                --restart always \
+                --network=production \
+                -p 80:80 \
+                \$PREVIOUS_DIR
+              
+              # Mettre à jour le symlink
+              rm -f \$CURRENT_SYMLINK
+              ln -sf \$PREVIOUS_DIR \$CURRENT_SYMLINK
+              
+              echo '✅ Rollback terminé'
+              
+              # Notification
+              curl -X POST -H 'Content-type: application/json' \
+                --data '{\"text\":\"🚨 Rollback automatique exécuté pour ${{ github.repository }} suite à un échec de déploiement\"}' \
+                ${{ secrets.SLACK_WEBHOOK_URL }}
+            else
+              echo '❌ Aucune version précédente disponible pour rollback'
+            fi
+          "

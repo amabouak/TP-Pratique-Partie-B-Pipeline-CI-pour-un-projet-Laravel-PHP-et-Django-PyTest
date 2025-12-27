@@ -1,0 +1,123 @@
+name: CI - Django PyTest
+
+# Le nom visible dans l'onglet "Actions" sur GitHub
+
+on:
+  push:
+    branches: ["main", "develop"]     # CI pour push
+  pull_request:
+    branches: ["main", "develop"]     # CI pour PR
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest            # Machine Linux GitHub Actions
+
+    steps:
+
+    # -------------------------------------------------------
+    # Étape 1 — Récupération du code du repository
+    # -------------------------------------------------------
+    - name: Checkout du repository
+      uses: actions/checkout@v4
+
+    # -------------------------------------------------------
+    # Étape 2 — Installer Python
+    # -------------------------------------------------------
+    - name: Installer Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"        # Recommandé pour Django 4.2 / 5.x
+
+    # -------------------------------------------------------
+    # Étape 3 — Installation des dépendances Python
+    # -------------------------------------------------------
+    - name: Installer dépendances Python
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pip install pytest pytest-django coverage
+
+    # -------------------------------------------------------
+    # Étape 4 — Générer configuration Django (.env)
+    # -------------------------------------------------------
+    - name: Créer .env pour les tests
+      run: |
+        echo "DEBUG=True" > .env
+        echo "SECRET_KEY=test-secret-key-for-ci-only" >> .env
+        echo "DATABASE_URL=sqlite:///db/test.sqlite3" >> .env
+        mkdir -p db
+        touch db/test.sqlite3
+
+    # -------------------------------------------------------
+    # Étape 5 — Base SQLite pour tests
+    # -------------------------------------------------------
+    - name: Préparer base SQLite
+      run: |
+        mkdir -p db
+        touch db/test.sqlite3
+
+    # -------------------------------------------------------
+    # Étape 6 — Migrations
+    # -------------------------------------------------------
+    - name: Appliquer migrations
+      run: |
+        cd mon-projet-django
+        python manage.py migrate --noinput
+
+    # -------------------------------------------------------
+    # Étape 7 — Collecte des fichiers statiques
+    # -------------------------------------------------------
+    - name: Collect static files
+      run: |
+        cd mon-projet-django
+        python manage.py collectstatic --noinput
+
+    # -------------------------------------------------------
+    # Étape 8 — Lancer les tests Pytest
+    # -------------------------------------------------------
+    - name: Lancer tests Pytest
+      run: |
+        cd mon-projet-django
+        pytest -v --disable-warnings --maxfail=1 --cov=app --cov-report=xml
+
+    # -------------------------------------------------------
+    # Étape 9 (optionnelle) — Upload coverage
+    # -------------------------------------------------------
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v3
+      with:
+        file: ./mon-projet-django/coverage.xml
+        flags: django-tests
+        name: codecov-umbrella
+
+    # -------------------------------------------------------
+    # Étape 10 (optionnelle) — Analyse de code
+    # -------------------------------------------------------
+    #  Linting Python (Flake8)
+    - name: Analyse du code (Flake8)
+      run: |
+        pip install flake8
+        cd mon-projet-django
+        flake8 .
+      continue-on-error: true
+
+    # Analyse statique (mypy)
+    - name: Analyse statique (mypy)
+      run: |
+        pip install mypy
+        cd mon-projet-django
+        mypy app/
+      continue-on-error: true
+
+    # -------------------------------------------------------
+    # Étape 11 — Upload test results
+    # -------------------------------------------------------
+    - name: Upload test results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: django-test-results
+        path: |
+          mon-projet-django/coverage.xml
+          mon-projet-django/.coverage
+
